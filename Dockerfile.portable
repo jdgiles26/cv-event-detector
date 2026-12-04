@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Portable CV Event Detector image: CPU-only, no NVIDIA base layer, no torch.
+#
+# This is the image that runs on an exe.dev VM, a laptop, or any plain x86-64 or
+# arm64 Linux host. The NVIDIA DeepStream variant is still built by `Dockerfile`
+# for hosts that have a GPU and that stack installed.
+#
+# Build:  docker build -f Dockerfile.portable -t cv-event-detector:portable .
+# Run:    docker run -p 8000:8000 -v cved-data:/data cv-event-detector:portable
+#
+# Behind a TLS-inspecting corporate proxy, pass the proxy's root certificate as
+# a BuildKit secret so pip and the weight fetcher can verify the re-signed
+# connection. The secret is mounted only for the two steps that use the network
+# and is never written into a layer:
+#
+#   docker build -f Dockerfile.portable -t cv-event-detector:portable \
+#     --build-arg HTTPS_PROXY="$HTTPS_PROXY" \
+#     --secret id=ca_bundle,src=/path/to/corporate-ca.crt .
+#
+# Omit --secret on an ordinary network and nothing changes: the mount is
+# optional and the steps fall back to the system trust store.
+
+# ----------------------------------------------------------------- build stage
+FROM python:3.12-slim-bookworm AS build
+
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1
+
+# gcc is needed by a couple of wheels that have no arm64 binary distribution.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc libc6-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+COPY requirements-portable.txt ./
+# setuptools and wheel are installed here, not in the runtime stage, so the
+# editable install below can run with --no-build-isolation and needs no network.
+RUN --mount=type=secret,id=ca_bundle,target=/run/secrets/ca_bundle \
+    set -eu; \
+    if [ -s /run/secrets/ca_bundle ]; then \
+      export PIP_CERT=/run/secrets/ca_bundle; \
+    fi; \
+    python -m venv /opt/venv; \
+    /opt/venv/bin/pip install --upgrade pip setuptools wheel; \
+    /opt/venv/bin/pip install -r requirements-portable.txt
+
+# --------------------------------------------------------------- runtime stage
+FROM python:3.12-slim-bookworm AS runtime
+
+LABEL org.opencontainers.image.title="CV Event Detector" \
+      org.opencontainers.image.description="Portable CV event detection with local open-source model review" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.source="https://github.com/jdgiles26/cv-event-detector"
+
+# ffmpeg transcodes clips to browser-playable H.264; libGL and libglib are
+# OpenCV's runtime dependencies even in the headless build. curl serves the
+# container healthcheck.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ffmpeg \
+      libgl1 \
+      libglib2.0-0 \
+      curl \
+      tini \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /opt/venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+WORKDIR /app
+COPY pyproject.toml README_portable.md ./
+COPY cved/ ./cved/
+# --no-build-isolation: the build backend is already in /opt/venv, so this step
+# installs the console script without touching the network.
+RUN pip install --no-deps --no-build-isolation --no-cache-dir -e .
+
+# Run as a non-root user. The data directory is a volume, so it is chowned here
+# rather than relying on the host's ownership.
+RUN useradd --create-home --uid 10001 cved \
+ && mkdir -p /data/output /data/models \
+ && chown -R cved:cved /data /app
+USER cved
+
+ENV CVED_HOST=0.0.0.0 \
+    CVED_PORT=8000 \
+    CVED_OUTPUT_DIR=/data/output \
+    CVED_WEIGHTS_DIR=/data/models \
+    CVED_DB_PATH=/data/output/events.db \
+    CVED_LOG_JSON=true
+
+VOLUME ["/data"]
+EXPOSE 8000
+
+# Fetch and verify the detector weights at build time so a cold start on an
+# air-gapped or rate-limited host does not need the network. 3.6 MB.
+RUN --mount=type=secret,id=ca_bundle,target=/run/secrets/ca_bundle,uid=10001 \
+    set -eu; \
+    if [ -s /run/secrets/ca_bundle ]; then \
+      export SSL_CERT_FILE=/run/secrets/ca_bundle; \
+    fi; \
+    cved weights pull yolox-nano
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=5 \
+    CMD curl -fsS http://127.0.0.1:8000/health || exit 1
+
+# tini reaps the OpenCV decoder threads' children and forwards SIGTERM, so a
+# `docker stop` closes streams cleanly instead of being killed after 10s.
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["cved", "serve"]

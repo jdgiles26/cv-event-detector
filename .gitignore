@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Test / coverage
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+
+# Model weights (downloaded + checksum-verified at runtime)
+models/
+*.onnx
+*.engine
+*.pt
+
+# Runtime output
+/tmp/via/
+output/
+*.mp4
+!tests/fixtures/*.mp4
+events.db
+events.db-wal
+events.db-shm
+*.log
+
+# Local secrets — never commit real credentials
+.env.local
+.env.*.local
+
+# Downloaded test fixtures (reference photo + detector weights), re-fetched on
+# first run and checksum-verified. Not committed: they are a cache.
+tests/.cache/
+
+# OS
+.DS_Store
+Thumbs.db

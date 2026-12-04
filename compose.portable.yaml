@@ -1,0 +1,192 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Portable deployment: the detector plus a local open-source model server.
+#
+#   docker compose -f compose.portable.yaml up -d                  # CPU, Ollama
+#   docker compose -f compose.portable.yaml --profile gpu up -d    # NVIDIA, vLLM
+#   docker compose -f compose.portable.yaml --profile observability up -d
+#
+# No NVIDIA runtime, no DeepStream and no GPU are required by the default
+# profile; it is the configuration verified on an exe.dev VM. The GPU profile
+# swaps the model server for vLLM and nothing else changes, because both speak
+# the same OpenAI-compatible API.
+
+name: cved
+
+services:
+  # ------------------------------------------------------------------ detector
+  detector:
+    build:
+      context: .
+      dockerfile: Dockerfile.portable
+    image: ${CVED_IMAGE:-cv-event-detector:portable}
+    restart: unless-stopped
+    ports:
+      - "${CVED_PORT:-8000}:8000"
+    volumes:
+      - cved-data:/data
+      # Read-only mount for video files to process. Override CVED_MEDIA_DIR to
+      # point at your own footage.
+      - "${CVED_MEDIA_DIR:-./media}:/media:ro"
+    environment:
+      CVED_OUTPUT_DIR: /data/output
+      CVED_WEIGHTS_DIR: /data/models
+      CVED_DB_PATH: /data/output/events.db
+      CVED_DETECTOR: "${CVED_DETECTOR:-yolox-nano}"
+      CVED_CONF_THRESHOLD: "${CVED_CONF_THRESHOLD:-0.30}"
+      CVED_MIN_EVENT_OBJECTS: "${CVED_MIN_EVENT_OBJECTS:-2}"
+      CVED_PRE_EVENT_SECONDS: "${CVED_PRE_EVENT_SECONDS:-5}"
+      CVED_POST_EVENT_SECONDS: "${CVED_POST_EVENT_SECONDS:-10}"
+      CVED_MAX_CLIP_SECONDS: "${CVED_MAX_CLIP_SECONDS:-30}"
+      CVED_EVENT_COOLDOWN_SECONDS: "${CVED_EVENT_COOLDOWN_SECONDS:-3}"
+      CVED_FRAME_STRIDE: "${CVED_FRAME_STRIDE:-0}"
+      # Review against whichever model service this profile started.
+      CVED_REVIEW_ENABLED: "${CVED_REVIEW_ENABLED:-true}"
+      CVED_LLM_BASE_URL: "${CVED_LLM_BASE_URL:-http://ollama:11434/v1}"
+      CVED_LLM_VISION_MODEL: "${CVED_LLM_VISION_MODEL:-qwen2.5vl:3b}"
+      CVED_REVIEW_KEYFRAMES: "${CVED_REVIEW_KEYFRAMES:-3}"
+      CVED_REVIEW_TIMEOUT_SECONDS: "${CVED_REVIEW_TIMEOUT_SECONDS:-180}"
+      CVED_REVIEW_CONCURRENCY: "${CVED_REVIEW_CONCURRENCY:-1}"
+      CVED_API_KEY: "${CVED_API_KEY:-}"
+      CVED_LOG_JSON: "true"
+      CVED_LOG_LEVEL: "${CVED_LOG_LEVEL:-INFO}"
+      CVED_OTEL_ENABLED: "${CVED_OTEL_ENABLED:-false}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
+    depends_on:
+      ollama:
+        condition: service_started
+        required: false
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 40s
+      retries: 5
+    # A CPU-only host should not have the detector starve the model server.
+    deploy:
+      resources:
+        limits:
+          cpus: "${CVED_CPU_LIMIT:-2.0}"
+          memory: ${CVED_MEMORY_LIMIT:-2g}
+
+  # -------------------------------------------------------------- model server
+  # Default: Ollama on CPU. Small quantized vision models are usable here; a
+  # 3B model answers in roughly 10-40s per event on 4 vCPUs, which is fine for
+  # a review stage that runs once per event rather than once per frame.
+  ollama:
+    image: ollama/ollama:0.12.11
+    restart: unless-stopped
+    volumes:
+      - ollama-models:/root/.ollama
+    environment:
+      OLLAMA_HOST: "0.0.0.0:11434"
+      OLLAMA_KEEP_ALIVE: "${OLLAMA_KEEP_ALIVE:-30m}"
+      # One request at a time: concurrent generation on CPU is slower overall.
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+    ports:
+      - "${OLLAMA_PORT:-11434}:11434"
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: ${OLLAMA_MEMORY_LIMIT:-8g}
+
+  # Pulls the vision model once, then exits. Separate from the server so a
+  # restart does not re-download several gigabytes.
+  model-pull:
+    image: ollama/ollama:0.12.11
+    restart: "no"
+    depends_on:
+      ollama:
+        condition: service_started
+    volumes:
+      - ollama-models:/root/.ollama
+    environment:
+      OLLAMA_HOST: "http://ollama:11434"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        model="${CVED_LLM_VISION_MODEL:-qwen2.5vl:3b}"
+        echo "Waiting for Ollama..."
+        for i in $$(seq 1 60); do
+          if ollama list >/dev/null 2>&1; then break; fi
+          sleep 2
+        done
+        if ollama list | grep -q "$${model%%:*}"; then
+          echo "$$model already present."
+        else
+          echo "Pulling $$model (this is a one-time download)..."
+          ollama pull "$$model"
+        fi
+        echo "Model ready."
+
+  # GPU alternative: vLLM. Same API, so only CVED_LLM_BASE_URL changes.
+  #   docker compose -f compose.portable.yaml --profile gpu up -d
+  #   CVED_LLM_BASE_URL=http://vllm:8000/v1
+  vllm:
+    profiles: ["gpu"]
+    image: vllm/vllm-openai:v0.11.2
+    restart: unless-stopped
+    command:
+      - --model=${VLLM_MODEL:-Qwen/Qwen2.5-VL-3B-Instruct}
+      - --max-model-len=${VLLM_MAX_MODEL_LEN:-8192}
+      - --gpu-memory-utilization=${VLLM_GPU_FRACTION:-0.85}
+      - --limit-mm-per-prompt={"image":8}
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+    ports:
+      - "${VLLM_PORT:-8001}:8000"
+    environment:
+      HUGGING_FACE_HUB_TOKEN: "${HUGGING_FACE_HUB_TOKEN:-}"
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  # ------------------------------------------------------------- observability
+  prometheus:
+    profiles: ["observability"]
+    image: prom/prometheus:v3.7.3
+    restart: unless-stopped
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+
+  grafana:
+    profiles: ["observability"]
+    image: grafana/grafana-oss:12.3.1
+    restart: unless-stopped
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_PASSWORD:-admin}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_INSTALL_PLUGINS: ""
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./deploy/grafana-datasource.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+    depends_on:
+      - prometheus
+
+volumes:
+  cved-data:
+  ollama-models:
+  hf-cache:
+  prometheus-data:
+  grafana-data:

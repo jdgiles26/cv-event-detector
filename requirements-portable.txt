@@ -1,0 +1,31 @@
+# CV Event Detector — portable runtime (macOS / Linux / CPU-only cloud VMs)
+#
+# Deliberately free of torch: detection runs on ONNX Runtime, which removes a
+# ~2 GB dependency from the install and is what makes this path viable on a
+# small CPU-only VM. Install onnxruntime-gpu instead of onnxruntime on NVIDIA
+# hosts; onnxruntime ships the CoreML provider on macOS arm64 wheels.
+
+# --- Web framework ---------------------------------------------------------
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+python-multipart>=0.0.9
+
+# --- Configuration and validation -----------------------------------------
+pydantic>=2.7.0
+pydantic-settings>=2.3.0
+
+# --- Inference and vision --------------------------------------------------
+onnxruntime>=1.18.0
+opencv-python-headless>=4.9.0
+numpy>=1.24.0
+
+# --- HTTP client (local VLM review over an OpenAI-compatible endpoint) -----
+httpx>=0.27.0
+
+# --- Observability ---------------------------------------------------------
+prometheus-client>=0.20.0
+
+# --- Optional: OpenTelemetry tracing (enable with CVED_OTEL_ENABLED=true) ---
+# opentelemetry-sdk>=1.25.0
+# opentelemetry-exporter-otlp-proto-http>=1.25.0
+# opentelemetry-instrumentation-fastapi>=0.46b0

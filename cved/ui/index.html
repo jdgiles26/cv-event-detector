@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <title>CV Event Detector — Operator Console</title>
+    <link rel="stylesheet" href="/ui/styles.css" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230e1116'/%3E%3Ccircle cx='16' cy='16' r='7' fill='none' stroke='%2358d6a0' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='16' r='2.5' fill='%2358d6a0'/%3E%3C/svg%3E"
+    />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div>
+          <h1>CV Event Detector</h1>
+          <p class="brand-sub">Operator console</p>
+        </div>
+      </div>
+
+      <div class="topbar-status" id="topbar-status">
+        <span class="pill pill-muted" id="pill-detector">detector …</span>
+        <span class="pill pill-muted" id="pill-review">review …</span>
+        <span class="pill pill-muted" id="pill-streams">streams …</span>
+        <span class="pill pill-muted" id="pill-feed" title="Live update channel">
+          <span class="dot" aria-hidden="true"></span><span data-label>connecting</span>
+        </span>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-ghost" id="btn-theme" title="Toggle theme">
+          Theme
+        </button>
+        <a class="btn btn-ghost" href="/docs" target="_blank" rel="noreferrer">API</a>
+        <button type="button" class="btn btn-ghost" id="btn-refresh">Refresh</button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist" aria-label="Sections">
+      <button role="tab" class="tab is-active" data-panel="panel-live" aria-selected="true">
+        Live
+      </button>
+      <button role="tab" class="tab" data-panel="panel-events" aria-selected="false">
+        Events <span class="tab-count" id="tab-count-events">0</span>
+      </button>
+      <button role="tab" class="tab" data-panel="panel-system" aria-selected="false">
+        System
+      </button>
+    </nav>
+
+    <main>
+      <!-- ------------------------------------------------------------ live -->
+      <section id="panel-live" class="panel is-active" role="tabpanel">
+        <div class="layout-split">
+          <form class="card form-card" id="form-stream" autocomplete="off">
+            <h2>Start a stream</h2>
+            <p class="hint">
+              A local file path, or an <code>rtsp://</code> / <code>http://</code> feed.
+            </p>
+
+            <label for="f-url">Source</label>
+            <input
+              id="f-url"
+              name="stream_url"
+              required
+              placeholder="/data/driveway.mp4 or rtsp://camera.local/stream"
+            />
+
+            <label for="f-name">Name</label>
+            <input id="f-name" name="stream_name" placeholder="driveway" />
+
+            <label for="f-pipeline">Pipeline</label>
+            <select id="f-pipeline" name="pipeline_id"></select>
+
+            <label for="f-prompt">Target classes</label>
+            <input id="f-prompt" name="prompt" placeholder="person . car . dog" />
+            <p class="hint" id="prompt-hint">
+              Dot-separated COCO class names. Leave blank for the server default.
+            </p>
+
+            <div class="field-row">
+              <div>
+                <label for="f-threshold">Confidence</label>
+                <input
+                  id="f-threshold"
+                  name="threshold"
+                  type="number"
+                  min="0.05"
+                  max="0.95"
+                  step="0.05"
+                  placeholder="0.35"
+                />
+              </div>
+              <div>
+                <label for="f-rois">Region of interest</label>
+                <input id="f-rois" name="rois" placeholder="x1,y1,x2,y2" />
+              </div>
+            </div>
+
+            <div class="checkbox-row">
+              <label><input type="checkbox" id="f-overlay" checked /> Draw overlay</label>
+              <label><input type="checkbox" id="f-loop" /> Loop file</label>
+            </div>
+
+            <button type="submit" class="btn btn-primary" id="btn-submit">
+              Start processing
+            </button>
+            <p class="form-message" id="form-message" role="status"></p>
+          </form>
+
+          <div class="stack">
+            <div class="card" id="card-streams">
+              <div class="card-head">
+                <h2>Streams</h2>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-prune">
+                  Forget finished
+                </button>
+              </div>
+              <div id="stream-list" class="stream-list">
+                <p class="empty">No streams yet.</p>
+              </div>
+            </div>
+
+            <div class="card">
+              <h2>Activity</h2>
+              <ul class="activity" id="activity-log">
+                <li class="empty">Waiting for updates…</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ---------------------------------------------------------- events -->
+      <section id="panel-events" class="panel" role="tabpanel">
+        <div class="card filter-card">
+          <div class="filters">
+            <div>
+              <label for="q-stream">Stream</label>
+              <select id="q-stream"><option value="">All</option></select>
+            </div>
+            <div>
+              <label for="q-class">Class</label>
+              <input id="q-class" placeholder="person" />
+            </div>
+            <div>
+              <label for="q-status">Review</label>
+              <select id="q-status">
+                <option value="">Any</option>
+                <option value="pending">Pending</option>
+                <option value="confirmed">Confirmed</option>
+                <option value="rejected">Rejected</option>
+                <option value="inconclusive">Inconclusive</option>
+                <option value="error">Error</option>
+                <option value="unavailable">Unavailable</option>
+                <option value="disabled">Disabled</option>
+              </select>
+            </div>
+            <div>
+              <label for="q-min">Min objects</label>
+              <input id="q-min" type="number" min="1" placeholder="2" />
+            </div>
+            <div>
+              <label for="q-order">Order</label>
+              <select id="q-order">
+                <option value="desc">Newest first</option>
+                <option value="asc">Oldest first</option>
+              </select>
+            </div>
+            <div class="filter-actions">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-apply">
+                Apply
+              </button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-clear">
+                Clear
+              </button>
+            </div>
+          </div>
+          <p class="hint" id="events-summary"></p>
+        </div>
+
+        <div class="event-grid" id="event-grid">
+          <p class="empty">No events recorded yet.</p>
+        </div>
+
+        <div class="pager" id="pager" hidden>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-prev">Previous</button>
+          <span id="pager-label"></span>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-next">Next</button>
+        </div>
+      </section>
+
+      <!-- ---------------------------------------------------------- system -->
+      <section id="panel-system" class="panel" role="tabpanel">
+        <div class="layout-split">
+          <div class="card">
+            <h2>Runtime</h2>
+            <dl class="kv" id="kv-runtime"></dl>
+          </div>
+          <div class="stack">
+            <div class="card">
+              <h2>Event statistics</h2>
+              <dl class="kv" id="kv-stats"></dl>
+            </div>
+            <div class="card">
+              <h2>Local model</h2>
+              <dl class="kv" id="kv-llm"></dl>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Effective configuration</h2>
+          <dl class="kv kv-dense" id="kv-settings"></dl>
+        </div>
+      </section>
+    </main>
+
+    <!-- Event detail -->
+    <dialog id="event-dialog" class="dialog">
+      <div class="dialog-head">
+        <h2 id="dialog-title">Event</h2>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-close-dialog">
+          Close
+        </button>
+      </div>
+      <div id="dialog-body" class="dialog-body"></div>
+    </dialog>
+
+    <div id="toasts" class="toasts" aria-live="polite"></div>
+
+    <script src="/ui/app.js" type="module"></script>
+  </body>
+</html>
