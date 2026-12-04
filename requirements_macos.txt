@@ -1,25 +1,16 @@
-# CV Event Detector - macOS Requirements
-# Optimized for Apple Silicon (M1/M2/M3/M4) with Metal GPU support
+# CV Event Detector — macOS requirements (compatibility file)
+#
+# The macOS install is now the same as every other platform: one portable
+# requirement set with no torch. Detection runs on ONNX Runtime, whose macOS
+# arm64 wheels ship the CoreML execution provider, so Apple Silicon is
+# accelerated without a ~2 GB PyTorch dependency.
+#
+#   pip install -r requirements_macos.txt
+#
+# is therefore the same as
+#
+#   pip install -r requirements-portable.txt
+#
+# ./scripts/dev-macos.sh does this for you and also installs the dev extras.
 
-# Core dependencies
-fastapi>=0.104.0
-uvicorn[standard]>=0.24.0
-pydantic>=2.5.0
-python-multipart>=0.0.6
-
-# Computer Vision
-opencv-python>=4.8.0
-numpy>=1.24.0
-pillow>=10.0.0
-
-# PyTorch with Metal (MPS) support for Apple Silicon
-# Note: These are CPU-only wheels for macOS, MPS is built-in
-torch>=2.1.0
-torchvision>=0.16.0
-
-# Utilities
-requests>=2.31.0
-python-dateutil>=2.8.0
-
-# Optional: For better performance on Intel Macs
-# mkl-service>=2.4.0; platform_machine == "x86_64"
+-r requirements-portable.txt
