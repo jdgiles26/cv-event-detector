@@ -22,7 +22,11 @@ from ..state import AppState, get_state, require_api_key
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api", tags=["streams"])
+# require_api_key is attached to the whole router, not to individual routes:
+# the reads serve footage and configuration, so they need the same guard as
+# the writes. /health, /ready and /metrics live on health.router, which has
+# no such dependency, so probes keep working without a credential.
+router = APIRouter(prefix="/api", tags=["streams"], dependencies=[Depends(require_api_key)])
 
 _MJPEG_BOUNDARY = "cvedframe"
 _PREVIEW_INTERVAL = 0.1
@@ -37,7 +41,6 @@ def _now() -> str:
     response_model=AddStreamResponse,
     status_code=202,
     summary="Submit a stream for processing",
-    dependencies=[Depends(require_api_key)],
 )
 async def add_stream(
     request: AddStreamRequest, state: AppState = Depends(get_state)
@@ -122,7 +125,6 @@ async def stream_status(stream_id: str, state: AppState = Depends(get_state)) ->
     "/stream",
     response_model=RemoveStreamResponse,
     summary="Stop and remove a stream",
-    dependencies=[Depends(require_api_key)],
 )
 async def remove_stream(
     request: RemoveStreamRequest, state: AppState = Depends(get_state)
@@ -153,7 +155,6 @@ async def remove_stream(
 @router.post(
     "/streams/prune",
     summary="Forget finished streams",
-    dependencies=[Depends(require_api_key)],
 )
 async def prune_streams(state: AppState = Depends(get_state)) -> dict[str, Any]:
     removed = await asyncio.to_thread(state.manager.prune_finished)

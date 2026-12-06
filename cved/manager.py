@@ -49,6 +49,7 @@ class PipelineParams:
     max_clip_duration: float = 30.0
     frame_skip_interval: int = 0
     minimum_detection_threshold: int = 3
+    min_dwell_seconds: float = 0.0
 
     @classmethod
     def from_settings(cls, settings: Settings) -> PipelineParams:
@@ -58,6 +59,7 @@ class PipelineParams:
             max_clip_duration=settings.max_clip_seconds,
             frame_skip_interval=settings.frame_stride,
             minimum_detection_threshold=settings.min_event_objects,
+            min_dwell_seconds=settings.min_dwell_seconds,
         )
 
     def to_payload(self) -> dict[str, Any]:
@@ -66,6 +68,7 @@ class PipelineParams:
             "max_clip_duration": self.max_clip_duration,
             "frame_skip_interval": self.frame_skip_interval,
             "minimum_detection_threshold": self.minimum_detection_threshold,
+            "min_dwell_seconds": self.min_dwell_seconds,
         }
 
 
@@ -113,11 +116,16 @@ class PipelineRegistry:
         return PipelineParams.from_settings(self._settings)
 
     def ensure_default(self) -> Pipeline:
+        # The get and the create stay in one lock acquisition. Releasing it
+        # between them let two concurrent first callers both pass the get;
+        # create() then resolved the id collision by generating a random uuid,
+        # leaving a second, permanent "Default Pipeline" in the registry.
+        # self._lock is an RLock, so the nested acquisition in create() is fine.
         with self._lock:
             existing = self._pipelines.get(DEFAULT_PIPELINE_ID)
             if existing is not None:
                 return existing
-        return self.create(name="Default Pipeline", pipeline_id=DEFAULT_PIPELINE_ID)
+            return self.create(name="Default Pipeline", pipeline_id=DEFAULT_PIPELINE_ID)
 
     def create(
         self,
@@ -260,6 +268,7 @@ class StreamManager:
             zones=ZoneSet.from_rois(rois),
             overlay=self.settings.overlay if overlay is None else overlay,
             min_event_objects=max(1, params.minimum_detection_threshold),
+            min_dwell_seconds=max(0.0, params.min_dwell_seconds),
             frame_stride=max(0, params.frame_skip_interval),
             # A pipeline configured with min > max would discard every event,
             # so the shorter of the two wins as the minimum.

@@ -449,10 +449,20 @@ class TestAgainstARealLocalModel:
     ) -> None:
         import os
 
+        # The docstring promises a skip; reading the variable directly raised
+        # KeyError instead, so the whole suite failed on any machine without a
+        # model server -- which is every machine that has not opted in.
+        base_url = os.environ.get("CVED_TEST_LLM_BASE_URL")
+        if not base_url:
+            pytest.skip(
+                "set CVED_TEST_LLM_BASE_URL to a running OpenAI-compatible "
+                "server (for example http://localhost:11434/v1) to run this test"
+            )
+
         configured = pipeline_settings.model_copy(
             update={
                 "review_enabled": True,
-                "llm_base_url": os.environ["CVED_TEST_LLM_BASE_URL"],
+                "llm_base_url": base_url,
                 "llm_vision_model": os.environ.get("CVED_TEST_LLM_VISION_MODEL", "qwen2.5vl:3b"),
                 "review_timeout_seconds": float(os.environ.get("CVED_TEST_LLM_TIMEOUT", "300")),
                 "review_max_retries": 2,

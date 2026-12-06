@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import sys
 from collections.abc import AsyncIterator
@@ -17,6 +18,11 @@ from fastapi.staticfiles import StaticFiles
 
 from .. import __version__
 from ..config import Settings, get_settings
+from ..store.startup import (
+    apply_startup_retention,
+    resolve_pending_reviews,
+    run_resumed_reviews,
+)
 from ..telemetry.tracing import configure_tracing, instrument_fastapi
 from .routes import events, health, pipelines, streams
 from .state import AppState, build_state
@@ -89,6 +95,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 exc,
             )
 
+        # Reconcile what a previous run left behind, before serving traffic.
+        # Both of these exercise store methods that had no caller at all, so a
+        # restart used to strand reviews at "pending" forever and the event
+        # table grew without bound on any camera left running.
+        try:
+            pruned = await asyncio.to_thread(
+                apply_startup_retention, state.store, resolved.event_retention
+            )
+            if pruned:
+                logger.info("Retention removed %d event(s) at startup", pruned)
+        except Exception as exc:
+            logger.error("Retention failed at startup (%s); continuing", exc)
+
+        resumed_task: asyncio.Task[None] | None = None
+        try:
+            resolution = await asyncio.to_thread(
+                resolve_pending_reviews, state.store, state.reviewer
+            )
+            if resolution.resumable and state.reviewer is not None:
+                # Re-reviewing can take tens of seconds per event on a CPU-only
+                # host, so it runs alongside the service rather than delaying
+                # readiness.
+                resumed_task = asyncio.create_task(
+                    run_resumed_reviews(state.store, state.reviewer, resolution.resumable)
+                )
+        except Exception as exc:
+            logger.error("Could not reconcile pending reviews (%s); continuing", exc)
+
         logger.info(
             "CV Event Detector %s listening on %s:%d (output=%s)",
             __version__,
@@ -100,6 +134,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             logger.info("Shutting down; stopping streams...")
+            if resumed_task is not None and not resumed_task.done():
+                resumed_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await resumed_task
             await asyncio.to_thread(state.shutdown)
 
     app = FastAPI(
