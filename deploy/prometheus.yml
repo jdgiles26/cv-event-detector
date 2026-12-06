@@ -1,0 +1,12 @@
+# Prometheus scrape configuration for the portable deployment.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: cv-event-detector
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["detector:8000"]
+        labels:
+          service: cv-event-detector
