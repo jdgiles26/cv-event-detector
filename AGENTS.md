@@ -179,9 +179,9 @@ CVED_TEST_LLM_VISION_MODEL=<model-alias> \
   .venv/bin/python -m pytest -q -m requires_llm
 ```
 
-464 tests are collected. The whole suite must pass; `requires_llm` must pass
+467 tests are collected. The whole suite must pass; `requires_llm` must pass
 whenever a model is reachable. With a model server running, the expected
-result is 464 passed and **nothing skipped** -- a skip there means the server
+result is 467 passed and **nothing skipped** -- a skip there means the server
 was not actually reached.
 
 Then prove the thing actually runs:

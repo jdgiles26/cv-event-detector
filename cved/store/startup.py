@@ -140,13 +140,29 @@ def _context(record: Any) -> dict[str, Any]:
     ``context_from_event`` works on a live ``Event``; a resumed review has only
     the persisted record, so the same keys are assembled from it.
     """
-    return {
+    context: dict[str, Any] = {
         "stream_name": record.stream_name,
         "duration_seconds": record.duration_seconds,
         "peak_objects": record.peak_objects,
         "class_counts": record.class_counts,
-        "trigger_prompt": record.trigger_prompt,
-        "min_objects": record.peak_objects,
+        # build_user_prompt reads `trigger_classes`, not `trigger_prompt`.
+        # Passing the latter left every resumed review described to the model
+        # as being about "[object]".
+        "trigger_classes": record.trigger_prompt or ", ".join(record.class_counts),
+        # Likewise `frame_count`: omitting it told the model it had been given
+        # 0 frames while the keyframes were in fact attached.
+        "frame_count": record.frame_count,
         "zones": [],
         "resumed_after_restart": True,
     }
+
+    # `min_objects` is deliberately absent. The configured threshold is not
+    # stored on the event row, and the obvious stand-in -- the peak the event
+    # reached -- renders as "at least N present at once" immediately above
+    # "Peak simultaneous count: N", a condition satisfied by construction that
+    # argues the model into confirming. build_user_prompt falls back to 1,
+    # which understates the gate but states nothing false. Persisting the
+    # threshold would let a resumed review restate it exactly; that needs a
+    # column on `events` and a field on `Event`, so it is left out of a change
+    # about restart reconciliation.
+    return context

@@ -559,3 +559,79 @@ class TestDwellGateIsReachable:
 
         assert without > 0, "the control run produced no event to suppress"
         assert with_dwell == 0, "the dwell gate did not suppress the event"
+
+
+# ------------------------------------------- 9. the resumed prompt is honest
+class TestResumedReviewPromptIsAccurate:
+    """A resumed review must describe the event it is actually judging.
+
+    The context for a live review is built by ``context_from_event`` from the
+    in-memory event. A resumed one has only the stored row, and the first
+    version of that rebuild quietly disagreed with ``build_user_prompt`` about
+    three keys. The prompt still rendered, so nothing failed -- it just told
+    the model things that were not true.
+    """
+
+    @staticmethod
+    def _record(store: EventStore) -> object:
+        from tests.test_store import make_event
+
+        store.insert_event(
+            make_event(
+                event_id="resumed",
+                created_at="2026-01-01T00:00:00.000+00:00",
+                counts={"dog": 2, "cat": 1},
+            ),
+            keyframe_paths=[],
+        )
+        records, _ = store.query(limit=1)
+        return records[0]
+
+    def test_the_prompt_names_the_real_trigger_classes(self, tmp_path: Path) -> None:
+        from cved.review.reviewer import build_user_prompt
+        from cved.store.startup import _context
+
+        store = EventStore(tmp_path / "events.db")
+        prompt = build_user_prompt(_context(self._record(store)))
+        store.close()
+
+        # build_user_prompt reads `trigger_classes`; the rebuild passed
+        # `trigger_prompt`, which nothing reads, so every resumed review was
+        # described to the model as being about "[object]".
+        assert "[object]" not in prompt, prompt
+
+    def test_the_prompt_states_the_real_frame_count(self, tmp_path: Path) -> None:
+        from cved.review.reviewer import build_user_prompt
+        from cved.store.startup import _context
+
+        store = EventStore(tmp_path / "events.db")
+        record = self._record(store)
+        prompt = build_user_prompt(_context(record))
+        store.close()
+
+        assert record.frame_count > 0, "fixture should store a frame count"
+        assert "given 0 frames" not in prompt, prompt
+        assert f"given {record.frame_count} frames" in prompt, prompt
+
+    def test_the_alert_condition_is_not_a_tautology(self, tmp_path: Path) -> None:
+        """The threshold must not be back-filled from the observed peak.
+
+        ``min_objects = peak_objects`` renders as "at least N present at once"
+        directly above "Peak simultaneous count: N" -- a condition that is
+        satisfied by construction, which argues the model into confirming.
+        """
+        from cved.review.reviewer import build_user_prompt
+        from cved.store.startup import _context
+
+        store = EventStore(tmp_path / "events.db")
+        record = self._record(store)
+        context = _context(record)
+        prompt = build_user_prompt(context)
+        store.close()
+
+        assert context.get("min_objects") != record.peak_objects, (
+            "the configured threshold is not stored on the row, so it must not "
+            "be invented from the peak the event happened to reach"
+        )
+        peak = record.peak_objects
+        assert f"at least {peak} of" not in prompt, prompt

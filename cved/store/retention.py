@@ -59,21 +59,12 @@ def apply_retention(store: EventStore, *, keep: int) -> int:
 
 
 def _referenced_files(store: EventStore) -> set[Path]:
-    """Every clip, keyframe and metadata file any surviving event points at."""
-    files: set[Path] = set()
-    # query() caps at 500 rows per call, so page until the table is exhausted.
-    offset = 0
-    while True:
-        records, total = store.query(limit=500, offset=offset)
-        if not records:
-            break
-        for record in records:
-            if record.clip_path:
-                files.add(Path(record.clip_path))
-            if record.metadata_path:
-                files.add(Path(record.metadata_path))
-            files.update(Path(frame) for frame in record.keyframe_paths)
-        offset += len(records)
-        if offset >= total:
-            break
-    return files
+    """Every clip, keyframe and metadata file any surviving event points at.
+
+    This was written by paging ``store.query()``, which costs a ``COUNT(*)``
+    scan per page and deserializes a full ``EventRecord`` for every row --
+    quadratic, and retention calls it twice. On a 100k-event database, the
+    exact case this feature exists to reclaim, that dominated startup.
+    ``referenced_paths()`` reads the three path columns in one pass.
+    """
+    return store.referenced_paths()
