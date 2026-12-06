@@ -177,6 +177,13 @@ class EventReviewer:
                     system=SYSTEM_PROMPT,
                     user_text=user_prompt,
                     images=list(keyframes),
+                    # Constrain decoding to the verdict shape where the server
+                    # can. The prompt asks for it too, because not every
+                    # server honours this -- but where it is honoured, a
+                    # malformed verdict stops being possible instead of
+                    # costing three attempts.
+                    json_schema=ReviewVerdict.model_json_schema(),
+                    schema_name="review_verdict",
                 )
                 verdict = parse_verdict(completion.content)
             except LlmTransportError as exc:

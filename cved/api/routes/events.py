@@ -20,7 +20,11 @@ from ..state import AppState, get_state, require_api_key
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/events", tags=["events"])
+# require_api_key is attached to the whole router, not to individual routes:
+# the reads serve footage and configuration, so they need the same guard as
+# the writes. /health, /ready and /metrics live on health.router, which has
+# no such dependency, so probes keep working without a credential.
+router = APIRouter(prefix="/api/events", tags=["events"], dependencies=[Depends(require_api_key)])
 
 _SSE_HEARTBEAT_SECONDS = 15.0
 
@@ -152,7 +156,6 @@ async def get_keyframe(event_id: str, index: int, state: AppState = Depends(get_
     "/{event_id}/review",
     response_model=ReviewResponse,
     summary="Review or re-review an event with the local model",
-    dependencies=[Depends(require_api_key)],
 )
 async def review_event(
     event_id: str,
@@ -236,7 +239,6 @@ async def review_event(
 @router.delete(
     "/{event_id}",
     summary="Delete an event and its files",
-    dependencies=[Depends(require_api_key)],
 )
 async def delete_event(
     event_id: str,

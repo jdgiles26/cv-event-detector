@@ -108,11 +108,24 @@ class VisionLlmClient:
         temperature: float = 0.1,
         max_tokens: int = 700,
         json_mode: bool = True,
+        json_schema: dict[str, Any] | None = None,
+        schema_name: str = "response",
     ) -> ChatCompletion:
         """Run one chat completion, optionally with images attached.
 
         Raises :class:`LlmTransportError` with ``retryable`` set so the caller
         can distinguish a timeout (retry) from a bad API key (do not retry).
+
+        ``json_schema`` asks the server to constrain decoding to that schema.
+        llama.cpp compiles it to a GBNF grammar, vLLM and Ollama do the
+        equivalent, and the result is that a reply which violates the schema
+        becomes unrepresentable rather than merely discouraged. This matters
+        most for the small local models this project targets: a 256M model
+        asked for JSON returns ``{}`` and burns all three retries, while the
+        same model under a grammar answers correctly first time.
+
+        Servers that do not support it are downgraded automatically; see
+        :func:`_downgrade_json_mode`.
         """
         content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
         for jpeg in images:
@@ -134,14 +147,23 @@ class VisionLlmClient:
             "stream": False,
         }
         if json_mode:
-            body["response_format"] = {"type": "json_object"}
+            if json_schema is not None:
+                # `strict` is deliberately not set: it obliges the schema to
+                # carry additionalProperties=false and list every field as
+                # required, which a pydantic schema with defaults does not.
+                # Sending it would earn a 400 from the stricter servers, and
+                # the grammar constraint works without it.
+                body["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {"name": schema_name, "schema": json_schema},
+                }
+            else:
+                body["response_format"] = {"type": "json_object"}
 
-        return await self._post_chat(body, allow_json_mode_retry=json_mode)
+        return await self._post_chat(body)
 
     # ----------------------------------------------------------------- private
-    async def _post_chat(
-        self, body: dict[str, Any], *, allow_json_mode_retry: bool
-    ) -> ChatCompletion:
+    async def _post_chat(self, body: dict[str, Any]) -> ChatCompletion:
         url = f"{self.base_url}/chat/completions"
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
@@ -155,19 +177,18 @@ class VisionLlmClient:
 
         if response.status_code >= 400:
             detail = response.text[:400]
-            # Some servers reject response_format outright; retry without it
-            # rather than losing the review entirely.
-            if (
-                allow_json_mode_retry
-                and response.status_code in (400, 404, 422, 501)
-                and "response_format" in body
-            ):
-                logger.info(
-                    "Model server rejected JSON mode (HTTP %d); retrying without it.",
-                    response.status_code,
-                )
-                retry_body = {k: v for k, v in body.items() if k != "response_format"}
-                return await self._post_chat(retry_body, allow_json_mode_retry=False)
+            # Local servers vary in what they accept; give up one level of
+            # constraint at a time rather than losing the review entirely.
+            if response.status_code in (400, 404, 422, 501):
+                weaker = _downgrade_json_mode(body)
+                if weaker is not None:
+                    logger.info(
+                        "Model server rejected %s (HTTP %d); retrying with %s.",
+                        _describe_json_mode(body),
+                        response.status_code,
+                        _describe_json_mode(weaker),
+                    )
+                    return await self._post_chat(weaker)
 
             raise LlmTransportError(
                 f"HTTP {response.status_code}: {detail}",
@@ -199,3 +220,32 @@ class VisionLlmClient:
             usage=payload.get("usage") or {},
             latency_ms=elapsed_ms,
         )
+
+
+def _describe_json_mode(body: dict[str, Any]) -> str:
+    """How this request constrains the reply, for a log line."""
+    fmt = body.get("response_format")
+    if not isinstance(fmt, dict):
+        return "no response_format"
+    kind = fmt.get("type")
+    return "a JSON schema" if kind == "json_schema" else f"response_format={kind}"
+
+
+def _downgrade_json_mode(body: dict[str, Any]) -> dict[str, Any] | None:
+    """The next weaker request to try when a server rejects this one.
+
+    Support is uneven across local servers: recent llama.cpp, vLLM and Ollama
+    take a full JSON schema, older builds take only ``json_object``, and some
+    OpenAI-compatible shims take neither. Rather than probe capabilities up
+    front -- which costs a round trip on every single review -- the first
+    request asks for the most it can use and steps down on rejection.
+
+    Returns ``None`` when nothing is left to give up, so the caller reports
+    the real error instead of looping.
+    """
+    fmt = body.get("response_format")
+    if not isinstance(fmt, dict):
+        return None
+    if fmt.get("type") == "json_schema":
+        return {**body, "response_format": {"type": "json_object"}}
+    return {key: value for key, value in body.items() if key != "response_format"}

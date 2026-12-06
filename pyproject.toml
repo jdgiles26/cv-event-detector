@@ -64,6 +64,26 @@ markers = [
 line-length = 100
 target-version = "py310"
 
+# The DeepStream track is NVIDIA's code, carried under
+# LicenseRef-NvidiaProprietary and built only by the CUDA Dockerfile. It
+# imports pyservicemaker, which exists solely inside the DeepStream container,
+# so it cannot be imported, tested or meaningfully checked here -- and
+# reformatting proprietary third-party source is not ours to do. Excluding it
+# keeps `ruff check .` a signal about this repository's own code rather than
+# 170 findings nobody may act on.
+# The "./" prefix matters. Ruff treats a pattern containing no slash as a
+# basename glob matching at any depth, so a bare "main.py" would also silence
+# cved/main.py -- the CLI, which is very much this repository's own code. A
+# leading "/" does not fix it either: that is read as an absolute path and
+# matches nothing, letting the whole legacy tree back in. Only the "./" form
+# anchors to the project root. Verified by planting a violation in
+# cved/main.py and checking it is still reported.
+exclude = [
+    "./main.py",
+    "./simple_config_updater.py",
+    "./gst-plugins",
+]
+
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "C4", "SIM"]
 ignore = ["B008", "E501"]

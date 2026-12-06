@@ -8,7 +8,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from fastapi import Depends, HTTPException, Request, status
-from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security import (
+    APIKeyHeader,
+    APIKeyQuery,
+    HTTPAuthorizationCredentials,
+    HTTPBearer,
+)
 
 from ..bus import EventBus
 from ..config import Settings
@@ -23,6 +28,10 @@ logger = logging.getLogger(__name__)
 
 _api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 _bearer = HTTPBearer(auto_error=False)
+# A browser cannot set headers on an EventSource connection or an <img> src, so
+# the console falls back to this for exactly those requests. CVED_API_KEY_ALLOW_QUERY
+# turns it off where full URLs end up in proxy logs.
+_api_key_query = APIKeyQuery(name="api_key", auto_error=False)
 
 
 @dataclass(slots=True)
@@ -116,8 +125,17 @@ async def require_api_key(
     state: AppState = Depends(get_state),
     header_key: str | None = Depends(_api_key_header),
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    query_key: str | None = Depends(_api_key_query),
 ) -> None:
-    """Guard mutating endpoints when ``CVED_API_KEY`` is configured.
+    """Guard every ``/api/*`` route when ``CVED_API_KEY`` is configured.
+
+    This is attached at router level, so it covers reads as well as writes. It
+    has to: the reads are the ones that serve recorded footage, live frames and
+    the effective configuration. Guarding only the mutating routes left a
+    configured deployment handing out clips to anyone who could reach the port.
+
+    ``/health``, ``/ready`` and ``/metrics`` are on a router without this
+    dependency, so an orchestrator can still probe an authenticated service.
 
     No key configured means the service is open, which is the right default for
     a laptop but must be set before exposing the service publicly.
@@ -127,12 +145,21 @@ async def require_api_key(
 
     expected = state.settings.api_key.get_secret_value()
     presented = header_key or (credentials.credentials if credentials else None)
+    if presented is None and state.settings.api_key_allow_query:
+        presented = query_key
     if presented and _constant_time_equals(presented, expected):
         return
 
+    # The accepted forms differ with the configuration, so say which ones are
+    # actually on: an operator who has turned the query parameter off should
+    # not be told to try it, and one who has it on should know it exists,
+    # because <img> and EventSource have no other way to authenticate.
+    accepted = "a valid X-API-Key header or bearer token is required"
+    if state.settings.api_key_allow_query:
+        accepted += " (or an api_key query parameter)"
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="a valid X-API-Key header or bearer token is required",
+        detail=accepted,
         headers={"WWW-Authenticate": "Bearer"},
     )
 

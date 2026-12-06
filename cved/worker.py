@@ -78,6 +78,7 @@ class StreamConfig:
     zones: ZoneSet = field(default_factory=ZoneSet)
     overlay: bool = True
     min_event_objects: int = 3
+    min_dwell_seconds: float = 0.0
     frame_stride: int = 0
     min_clip_seconds: float = 1.0
     max_clip_seconds: float = 30.0
@@ -236,48 +237,53 @@ class StreamWorker:
             self._publish({"type": "stream.error", "stream": self.snapshot()})
             return
 
-        source_fps = capture.get(cv2.CAP_PROP_FPS)
-        width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1280
-        height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 720
-        if not source_fps or source_fps <= 0 or source_fps > 240:
-            source_fps = 30.0
-
-        self._engine = EventEngine(
-            stream_id=self.config.stream_id,
-            stream_name=self.config.stream_name,
-            fps=source_fps,
-            frame_width=width,
-            frame_height=height,
-            prompt=self.prompt,
-            zones=self.config.zones,
-            min_event_objects=self.config.min_event_objects,
-            pre_event_seconds=self.settings.pre_event_seconds,
-            post_event_seconds=self.settings.post_event_seconds,
-            min_clip_seconds=self.config.min_clip_seconds,
-            max_clip_seconds=self.config.max_clip_seconds,
-            cooldown_seconds=self.settings.event_cooldown_seconds,
-            require_confirmed=self.config.is_live,
-        )
-
-        self.state = StreamState.RUNNING
-        self.started_at = time.time()
-        logger.info(
-            "Stream %s running: %dx%d @ %.1ffps, trigger=%d of [%s]",
-            self.config.stream_name,
-            width,
-            height,
-            source_fps,
-            self.config.min_event_objects,
-            ", ".join(self.prompt.class_names[:8]),
-        )
-        self._publish({"type": "stream.started", "stream": self.snapshot()})
-
-        stride = max(0, self.config.frame_stride)
-        since = 0
-        wall_start = time.monotonic()
-        read_failures = 0
-
+        # Everything from here on is guarded. Previously the fps probe, the
+        # EventEngine construction and the start notification sat outside the
+        # try, so a failure in any of them killed the thread with the state
+        # still STARTING -- which active_count() counts as active and
+        # prune_finished() never removes -- and leaked the capture handle.
         try:
+            source_fps = capture.get(cv2.CAP_PROP_FPS)
+            width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1280
+            height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 720
+            if not source_fps or source_fps <= 0 or source_fps > 240:
+                source_fps = 30.0
+
+            self._engine = EventEngine(
+                stream_id=self.config.stream_id,
+                stream_name=self.config.stream_name,
+                fps=source_fps,
+                frame_width=width,
+                frame_height=height,
+                prompt=self.prompt,
+                zones=self.config.zones,
+                min_event_objects=self.config.min_event_objects,
+                min_dwell_seconds=self.config.min_dwell_seconds,
+                pre_event_seconds=self.settings.pre_event_seconds,
+                post_event_seconds=self.settings.post_event_seconds,
+                min_clip_seconds=self.config.min_clip_seconds,
+                max_clip_seconds=self.config.max_clip_seconds,
+                cooldown_seconds=self.settings.event_cooldown_seconds,
+                require_confirmed=self.config.is_live,
+            )
+
+            self.state = StreamState.RUNNING
+            self.started_at = time.time()
+            logger.info(
+                "Stream %s running: %dx%d @ %.1ffps, trigger=%d of [%s]",
+                self.config.stream_name,
+                width,
+                height,
+                source_fps,
+                self.config.min_event_objects,
+                ", ".join(self.prompt.class_names[:8]),
+            )
+            self._publish({"type": "stream.started", "stream": self.snapshot()})
+
+            stride = max(0, self.config.frame_stride)
+            since = 0
+            wall_start = time.monotonic()
+            read_failures = 0
             while not self._stop.is_set():
                 ok, frame = capture.read()
                 if not ok or frame is None:
@@ -333,6 +339,11 @@ class StreamWorker:
                 if trailing is not None:
                     self._finish_event(trailing)
 
+        except Exception as exc:
+            self.state = StreamState.ERROR
+            self.error = str(exc)
+            logger.exception("Stream %s failed: %s", self.config.stream_name, exc)
+            self._publish({"type": "stream.error", "stream": self.snapshot()})
         finally:
             capture.release()
             self.finished_at = time.time()
@@ -340,6 +351,10 @@ class StreamWorker:
                 self.state = StreamState.STOPPED
             elif self.state is StreamState.RUNNING:
                 self.state = StreamState.COMPLETED
+            elif self.state is StreamState.STARTING:
+                # Reached only if the guarded block failed before RUNNING.
+                self.state = StreamState.ERROR
+                self.error = self.error or "stream failed during startup"
             if self.metrics:
                 self.metrics.buffer_bytes.labels(self.config.stream_name).set(0)
             logger.info(

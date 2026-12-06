@@ -695,3 +695,84 @@ class TestAgainstConfiguredModelServer:
         }, f"review failed: {outcome.error}"
         assert outcome.verdict is not None
         assert 0.0 <= outcome.verdict.confidence <= 1.0
+
+
+# ------------------------------------------------- grammar-constrained output
+class TestStructuredOutputNegotiation:
+    """The reviewer asks the server to make a bad verdict unrepresentable.
+
+    ``response_format: {"type": "json_object"}`` only promises *some* JSON, and
+    a small model happily answers ``{}`` -- valid JSON, no verdict, three
+    wasted attempts. Passing the schema itself lets llama.cpp, vLLM and Ollama
+    constrain decoding to the verdict shape.
+
+    Support is uneven, so the client steps down one rung at a time rather than
+    failing. Each rung is asserted here against a real HTTP server.
+    """
+
+    async def test_the_verdict_schema_is_sent(self, server: ModelServer) -> None:
+        server.script(Reply())
+        client = VisionLlmClient(server.base_url, model="m", timeout=5.0)
+        await reviewer(client).review([b"jpeg-bytes"], CONTEXT)
+
+        sent = server.chat_requests[0]["body"]["response_format"]
+        assert sent["type"] == "json_schema"
+        assert sent["json_schema"]["name"] == "review_verdict"
+        # The real model's schema, not a hand-copied one that can drift.
+        assert sent["json_schema"]["schema"] == ReviewVerdict.model_json_schema()
+        # `strict` obliges additionalProperties=false and every field
+        # required, which this schema does not satisfy; claiming it earns a
+        # 400 from the stricter servers.
+        assert "strict" not in sent["json_schema"]
+
+    async def test_a_server_without_schema_support_falls_back_one_rung(
+        self, server: ModelServer
+    ) -> None:
+        server.script(Reply(reject_schema_mode=True), Reply())
+        client = VisionLlmClient(server.base_url, model="m", timeout=5.0)
+        outcome = await reviewer(client).review([b"jpeg-bytes"], CONTEXT)
+
+        assert outcome.status is ReviewStatus.CONFIRMED
+        kinds = [r["body"]["response_format"]["type"] for r in server.chat_requests]
+        assert kinds == ["json_schema", "json_object"], kinds
+
+    async def test_a_server_without_any_json_mode_falls_all_the_way(
+        self, server: ModelServer
+    ) -> None:
+        server.script(Reply(reject_json_mode=True), Reply(reject_json_mode=True), Reply())
+        client = VisionLlmClient(server.base_url, model="m", timeout=5.0)
+        outcome = await reviewer(client).review([b"jpeg-bytes"], CONTEXT)
+
+        assert outcome.status is ReviewStatus.CONFIRMED
+        requests = server.chat_requests
+        assert [r["body"].get("response_format", {}).get("type") for r in requests] == [
+            "json_schema",
+            "json_object",
+            None,
+        ]
+
+    async def test_the_downgrade_is_not_counted_as_a_review_attempt(
+        self, server: ModelServer
+    ) -> None:
+        """Negotiation is transport, not a failed verdict.
+
+        If a downgrade consumed one of the three retries, a server that merely
+        speaks an older dialect would get two tries at the actual review
+        instead of three.
+        """
+        server.script(
+            Reply(reject_json_mode=True),
+            Reply(reject_json_mode=True),
+            Reply(content="not json at all"),
+            Reply(reject_json_mode=True),
+            Reply(reject_json_mode=True),
+            Reply(content="still not json"),
+            Reply(reject_json_mode=True),
+            Reply(reject_json_mode=True),
+            Reply(),
+        )
+        client = VisionLlmClient(server.base_url, model="m", timeout=5.0)
+        outcome = await reviewer(client, max_retries=2).review([b"jpeg-bytes"], CONTEXT)
+
+        assert outcome.status is ReviewStatus.CONFIRMED
+        assert outcome.attempts == 3
