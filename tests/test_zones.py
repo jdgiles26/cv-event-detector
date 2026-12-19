@@ -32,6 +32,12 @@ class TestParsing:
         zones = ZoneSet.from_rois([[0, 0, 100, 0, 50, 90]])
         assert zones.zones[0].points == ((0, 0), (100, 0), (50, 90))
 
+    def test_flat_polygon_accepts_any_even_count_not_just_six(self) -> None:
+        """A four-vertex quadrilateral given flat is eight numbers, not six."""
+        zones = ZoneSet.from_rois([[0, 0, 100, 0, 120, 100, 20, 100]])
+        assert len(zones) == 1
+        assert zones.zones[0].points == ((0, 0), (100, 0), (120, 100), (20, 100))
+
     def test_normalised_coordinates_are_detected(self) -> None:
         zones = ZoneSet.from_rois([[0.0, 0.0, 0.5, 1.0]])
         assert zones.zones[0].normalised
@@ -40,11 +46,34 @@ class TestParsing:
         zones = ZoneSet.from_rois([[0, 0, 400, 480]])
         assert not zones.zones[0].normalised
 
+    def test_one_is_the_exact_normalisation_boundary(self) -> None:
+        """The module documents ``<= 1.0`` as normalised; 1.0 is in, 1.5 is out.
+
+        Getting this wrong is silent: a small absolute ROI would be rescaled to
+        the frame and the zone would land somewhere else entirely.
+        """
+        assert ZoneSet.from_rois([[0.0, 0.0, 1.0, 1.0]]).zones[0].normalised
+        assert not ZoneSet.from_rois([[0.0, 0.0, 1.5, 1.0]]).zones[0].normalised
+
     def test_several_zones_are_named_in_order(self) -> None:
         zones = ZoneSet.from_rois([[0, 0, 10, 10], [20, 20, 30, 30]])
         assert [zone.name for zone in zones.zones] == ["zone_1", "zone_2"]
 
-    @pytest.mark.parametrize("bad", [[], [[1, 2]], [[1, 2, 3]], ["nonsense"], [None]])
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            [],
+            [[1, 2]],
+            [[1, 2, 3]],
+            ["nonsense"],
+            [None],
+            # An odd coordinate count has no last vertex. Pairing it off anyway
+            # raises IndexError, which from_rois does not catch, so the whole
+            # stream submission would fail on one malformed zone.
+            [0, 0, 100, 0, 50, 90, 25],
+            [0, 0, 100, 0, 50],
+        ],
+    )
     def test_malformed_rois_are_skipped_not_fatal(self, bad: list) -> None:
         """A bad ROI must never crash stream submission."""
         assert len(ZoneSet.from_rois([bad])) == 0
@@ -97,7 +126,18 @@ class TestContainment:
 
     def test_degenerate_polygon_contains_nothing(self) -> None:
         zone = Zone(name="line", points=((0, 0), (100, 0)))
-        assert not zone.contains((50, 0), SHAPE)
+        # `is False`, not just falsy: Zone.contains is declared `-> bool` and
+        # a None leaking out of the short-circuit would satisfy `not`.
+        assert zone.contains((50, 0), SHAPE) is False
+
+    def test_contains_returns_real_booleans(self) -> None:
+        """The declared return type, pinned at both ends.
+
+        A raw OpenCV distance would still read as truthy inside the polygon.
+        """
+        zone = Zone(name="box", points=((0, 0), (100, 0), (100, 100), (0, 100)))
+        assert zone.contains((50, 50), SHAPE) is True
+        assert zone.contains((500, 500), SHAPE) is False
 
 
 def test_payload_round_trip() -> None:

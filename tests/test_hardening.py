@@ -333,6 +333,154 @@ class TestRetentionActuallyRuns:
         finally:
             store.close()
 
+    def _seed(self, store, tmp_path: Path, count: int) -> list[Path]:
+        """``count`` real events, each with a real clip file on disk."""
+        from tests.test_store import make_event
+
+        clips: list[Path] = []
+        for index in range(count):
+            clip = tmp_path / f"clip{index}.mp4"
+            clip.write_bytes(b"\x00" * 64)
+            clips.append(clip)
+            store.insert_event(
+                make_event(stream_id="s", event_id=f"e{index}", created_at=_stamp(index)),
+                clip_path=clip,
+            )
+        return clips
+
+    def test_keeping_exactly_one_event_still_prunes(self, tmp_path: Path) -> None:
+        """``keep=1`` is a real limit, not another spelling of 'unlimited'.
+
+        The no-op guard is ``keep <= 0``. If that boundary ever drifts up by
+        one, a deployment configured to keep a single event keeps all of them
+        and the disk fills -- silently, because retention still reports success.
+        """
+        from cved.store.retention import apply_retention
+
+        store = EventStore(tmp_path / "events.db")
+        try:
+            clips = self._seed(store, tmp_path, 4)
+            removed = apply_retention(store, keep=1)
+            assert removed == 3
+            _, total = store.query(limit=10)
+            assert total == 1
+            assert [clip.exists() for clip in clips] == [False, False, False, True]
+        finally:
+            store.close()
+
+    def test_pruning_exactly_one_event_unlinks_its_clip(self, tmp_path: Path) -> None:
+        """``removed <= 0`` short-circuits; a single removal must not take that path.
+
+        If the guard became ``removed <= 1`` the row would be gone but its clip
+        would stay on disk forever -- an orphan no later run can find, because
+        the only record of its path was the row just deleted.
+        """
+        from cved.store.retention import apply_retention
+
+        store = EventStore(tmp_path / "events.db")
+        try:
+            clips = self._seed(store, tmp_path, 3)
+            removed = apply_retention(store, keep=2)
+            assert removed == 1
+            assert clips[0].exists() is False, "orphaned clip was left on disk"
+            assert clips[1].exists() is True
+            assert clips[2].exists() is True
+        finally:
+            store.close()
+
+    def test_retention_reports_zero_when_nothing_was_over_the_limit(self, tmp_path: Path) -> None:
+        """The return value is a count, so 'nothing removed' is 0 -- not None, not 1.
+
+        The caller logs it and the /stats endpoint serves it; ``None`` would
+        raise there and a wrong integer would misreport housekeeping.
+        """
+        from cved.store.retention import apply_retention
+
+        store = EventStore(tmp_path / "events.db")
+        try:
+            clips = self._seed(store, tmp_path, 2)
+            removed = apply_retention(store, keep=5)
+            assert removed == 0
+            assert isinstance(removed, int)
+            assert all(clip.exists() for clip in clips), "kept events lost their clips"
+            _, total = store.query(limit=10)
+            assert total == 2
+        finally:
+            store.close()
+
+    def test_a_clip_shared_by_a_surviving_event_is_never_unlinked(self, tmp_path: Path) -> None:
+        """Only files no surviving row references may be removed."""
+        from cved.store.retention import apply_retention
+        from tests.test_store import make_event
+
+        store = EventStore(tmp_path / "events.db")
+        try:
+            shared = tmp_path / "shared.mp4"
+            shared.write_bytes(b"\x00" * 64)
+            doomed = tmp_path / "doomed.mp4"
+            doomed.write_bytes(b"\x00" * 64)
+            store.insert_event(
+                make_event(stream_id="s", event_id="old", created_at=_stamp(0)),
+                clip_path=doomed,
+            )
+            store.insert_event(
+                make_event(stream_id="s", event_id="older-shared", created_at=_stamp(1)),
+                clip_path=shared,
+            )
+            store.insert_event(
+                make_event(stream_id="s", event_id="newest", created_at=_stamp(2)),
+                clip_path=shared,
+            )
+
+            removed = apply_retention(store, keep=1)
+            assert removed == 2
+            assert shared.exists() is True, "a live event's clip was deleted"
+            assert doomed.exists() is False
+        finally:
+            store.close()
+
+    def test_missing_files_do_not_abort_retention(self, tmp_path: Path) -> None:
+        """A clip deleted out from under us is skipped; the rows still go."""
+        from cved.store.retention import apply_retention
+
+        store = EventStore(tmp_path / "events.db")
+        try:
+            clips = self._seed(store, tmp_path, 4)
+            clips[0].unlink()  # gone before retention runs
+            removed = apply_retention(store, keep=1)
+            assert removed == 3
+            _, total = store.query(limit=10)
+            assert total == 1
+        finally:
+            store.close()
+
+    def test_the_retention_log_reports_the_true_unlink_count(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """That log line is the only operational record of what retention deleted.
+
+        Nothing else reports it -- there is no return value for files, only for
+        rows. An operator reconciling disk usage against this number needs it to
+        be the real count.
+        """
+        import logging
+
+        from cved.store.retention import apply_retention
+
+        store = EventStore(tmp_path / "events.db")
+        try:
+            self._seed(store, tmp_path, 5)
+            with caplog.at_level(logging.INFO, logger="cved.store.retention"):
+                removed = apply_retention(store, keep=2)
+            assert removed == 3
+            messages = [r.getMessage() for r in caplog.records]
+            summary = [m for m in messages if "unlinked" in m]
+            assert summary, f"retention logged no summary line: {messages}"
+            assert "unlinked 3 file(s)" in summary[0], summary[0]
+            assert "removed 3 event(s)" in summary[0], summary[0]
+        finally:
+            store.close()
+
     def test_retention_of_zero_is_a_no_op(self, tmp_path: Path) -> None:
         from cved.store.retention import apply_retention
         from tests.test_store import make_event
