@@ -38,6 +38,18 @@ function headers(extra = {}) {
   return result;
 }
 
+// EventSource, <img>, <video>, a download link and window.open() all issue
+// their own requests and none of them can carry a header, so on a secured
+// server the key has to travel in the query string instead. The server accepts
+// it there for GET routes only, and only while CVED_API_KEY_ALLOW_QUERY is on
+// (see cved/api/state.py) -- an operator who would rather keep keys out of
+// browser history and access logs turns that off, at the cost of the live
+// preview and inline playback in this console.
+function mediaUrl(path) {
+  if (!path || !state.apiKey) return path;
+  return `${path}${path.includes("?") ? "&" : "?"}api_key=${encodeURIComponent(state.apiKey)}`;
+}
+
 async function api(path, options = {}) {
   const response = await fetch(path, {
     ...options,
@@ -55,6 +67,9 @@ async function api(path, options = {}) {
       } catch {
         /* private browsing */
       }
+      // The feed and every <img> already on the page were opened without a
+      // key; they need the new one, and only a reconnect can give it to them.
+      if (state.feed) connectFeed();
       return api(path, options);
     }
   }
@@ -177,9 +192,13 @@ function renderStreams() {
               : "warn";
       const preview = running
         ? `<img class="stream-preview" alt="Live preview of ${escapeHtml(stream.stream_name)}"
-             src="/api/streams/${encodeURIComponent(stream.stream_id)}/preview.mjpg" />`
+             src="${escapeHtml(
+               mediaUrl(`/api/streams/${encodeURIComponent(stream.stream_id)}/preview.mjpg`),
+             )}" />`
         : `<img class="stream-preview" alt="Last frame from ${escapeHtml(stream.stream_name)}"
-             src="/api/streams/${encodeURIComponent(stream.stream_id)}/snapshot.jpg"
+             src="${escapeHtml(
+               mediaUrl(`/api/streams/${encodeURIComponent(stream.stream_id)}/snapshot.jpg`),
+             )}"
              onerror="this.style.visibility='hidden'" />`;
 
       const classes = (stream.trigger_classes || []).map((name) => `<span class="chip">${escapeHtml(name)}</span>`).join("");
@@ -361,9 +380,13 @@ function renderEvents() {
     .map((event) => {
       const playable = event.clip_url && event.video?.browser_playable !== false;
       const media = playable
-        ? `<video src="${escapeHtml(event.clip_url)}" preload="metadata" muted playsinline controls></video>`
+        ? `<video src="${escapeHtml(
+            mediaUrl(event.clip_url),
+          )}" preload="metadata" muted playsinline controls></video>`
         : event.keyframe_urls?.length
-          ? `<img src="${escapeHtml(event.keyframe_urls[0])}" alt="Keyframe" loading="lazy" />`
+          ? `<img src="${escapeHtml(
+              mediaUrl(event.keyframe_urls[0]),
+            )}" alt="Keyframe" loading="lazy" />`
           : '<div class="no-media">No clip on disk</div>';
 
       const counts = Object.entries(event.class_counts || {})
@@ -437,7 +460,12 @@ async function showEvent(eventId) {
     const { event } = await api(`/api/events/${encodeURIComponent(eventId)}`);
     const verdict = event.review?.verdict;
     const keyframes = (event.keyframe_urls || [])
-      .map((url, index) => `<img src="${escapeHtml(url)}" alt="Keyframe ${index + 1}" loading="lazy" />`)
+      .map(
+        (url, index) =>
+          `<img src="${escapeHtml(mediaUrl(url))}" alt="Keyframe ${
+            index + 1
+          }" loading="lazy" />`,
+      )
       .join("");
 
     const tracks = (event.tracks || [])
@@ -454,7 +482,9 @@ async function showEvent(eventId) {
     $("#dialog-body").innerHTML = `
       ${
         event.clip_url
-          ? `<video src="${escapeHtml(event.clip_url)}" controls autoplay muted playsinline></video>`
+          ? `<video src="${escapeHtml(
+              mediaUrl(event.clip_url),
+            )}" controls autoplay muted playsinline></video>`
           : '<p class="empty">The clip is no longer on disk.</p>'
       }
       <dl class="kv">
@@ -498,10 +528,12 @@ async function showEvent(eventId) {
         <button type="button" class="btn btn-ghost btn-sm" data-dialog-action="review">Re-review</button>
         ${
           event.clip_url
-            ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(event.clip_url)}" download>Download clip</a>
-               <a class="btn btn-ghost btn-sm" href="/api/events/${escapeHtml(
-                 event.event_id,
-               )}/metadata" target="_blank" rel="noreferrer">Metadata</a>`
+            ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(
+                mediaUrl(event.clip_url),
+              )}" download>Download clip</a>
+               <a class="btn btn-ghost btn-sm" href="${escapeHtml(
+                 mediaUrl(`/api/events/${encodeURIComponent(event.event_id)}/metadata`),
+               )}" target="_blank" rel="noreferrer">Metadata</a>`
             : ""
         }
       </div>`;
@@ -637,7 +669,7 @@ function describe(payload) {
 
 function connectFeed() {
   if (state.feed) state.feed.close();
-  const feed = new EventSource("/api/events/stream");
+  const feed = new EventSource(mediaUrl("/api/events/stream"));
   state.feed = feed;
 
   feed.onopen = () => {
@@ -727,7 +759,10 @@ function wire() {
     const streamId = button.closest("[data-stream]").dataset.stream;
     if (button.dataset.action === "stop") stopStream(streamId);
     if (button.dataset.action === "snapshot") {
-      window.open(`/api/streams/${encodeURIComponent(streamId)}/snapshot.jpg`, "_blank");
+      window.open(
+        mediaUrl(`/api/streams/${encodeURIComponent(streamId)}/snapshot.jpg`),
+        "_blank",
+      );
     }
   });
 

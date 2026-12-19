@@ -17,6 +17,7 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -366,8 +367,13 @@ class EventStore:
             clauses.append("peak_objects >= ?")
             params.append(int(min_objects))
         if class_name:
-            # class_counts is a JSON object keyed by class name.
-            clauses.append("json_extract(class_counts, '$.' || ?) IS NOT NULL")
+            # class_counts is a JSON object keyed by class name. Matching the key
+            # through json_each keeps the name a bound parameter: splicing it into
+            # a JSON path instead made '$.' || 'traffic.light' mean the nested key
+            # light inside traffic (so an exact key never matched), and on SQLite
+            # before 3.38 an unbalanced quote in the name raised rather than
+            # returning NULL, turning a plain GET into a 500.
+            clauses.append("EXISTS (SELECT 1 FROM json_each(events.class_counts) WHERE key = ?)")
             params.append(class_name)
 
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -415,6 +421,32 @@ class EventStore:
             "by_stream": {row["name"]: int(row["n"]) for row in by_stream},
         }
 
+    def healthy(self) -> bool:
+        """Whether the store can actually be written to right now.
+
+        ``/ready`` used to check that ``output_dir`` existed, which proved
+        neither that the database was where the configuration said nor that its
+        directory was writable. This writes a single row to a dedicated table
+        and keeps it, so the probe exercises the real file on the real
+        filesystem without touching event data or growing without bound.
+        """
+        try:
+            with self._lock:
+                self._connection.execute(
+                    "CREATE TABLE IF NOT EXISTS store_health ("
+                    "  id INTEGER PRIMARY KEY CHECK (id = 1), checked_at REAL NOT NULL)"
+                )
+                self._connection.execute(
+                    "INSERT INTO store_health (id, checked_at) VALUES (1, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET checked_at = excluded.checked_at",
+                    (time.time(),),
+                )
+                self._connection.commit()
+            return True
+        except sqlite3.Error as exc:
+            logger.warning("Event store is not writable: %s", exc)
+            return False
+
     def pending_reviews(self, limit: int = 20) -> list[EventRecord]:
         records, _ = self.query(review_status=ReviewStatus.PENDING.value, limit=limit, order="asc")
         return records
@@ -442,3 +474,29 @@ class EventStore:
             ).fetchall()
         for row in rows:
             yield Path(row["clip_path"])
+
+    def referenced_paths(self) -> set[Path]:
+        """Every clip, metadata and keyframe path a stored event points at.
+
+        Deliberately narrow. Retention needs the paths and nothing else, and
+        assembling them by paging ``query()`` cost a ``COUNT(*)`` scan per page
+        plus a full ``EventRecord`` deserialization per row -- quadratic on
+        exactly the oversized databases retention exists to reclaim. Measured
+        on 20k events: 0.96 s per snapshot that way, and retention takes two
+        snapshots; this is one pass over three columns.
+        """
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT clip_path, metadata_path, keyframe_paths FROM events"
+            ).fetchall()
+
+        paths: set[Path] = set()
+        for row in rows:
+            for column in ("clip_path", "metadata_path"):
+                value = row[column]
+                if value:
+                    paths.add(Path(value))
+            for frame in _loads(row["keyframe_paths"], []) or []:
+                if frame:
+                    paths.add(Path(str(frame)))
+        return paths

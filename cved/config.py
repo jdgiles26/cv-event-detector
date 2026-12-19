@@ -55,7 +55,18 @@ class Settings(BaseSettings):
     )
     api_key: SecretStr | None = Field(
         default=None,
-        description="When set, mutating endpoints require 'X-API-Key' or a bearer token.",
+        description=(
+            "When set, every /api/* route requires 'X-API-Key' or a bearer token. "
+            "/health, /ready and /metrics stay open so an orchestrator can probe them."
+        ),
+    )
+    api_key_allow_query: bool = Field(
+        default=True,
+        description=(
+            "Also accept the key as an 'api_key' query parameter. The console needs "
+            "this for EventSource and <img> requests, which cannot set headers. Turn "
+            "it off behind a proxy that logs full URLs."
+        ),
     )
     # NoDecode: pydantic-settings would otherwise try to JSON-decode a list
     # field read from the environment and raise before the splitting
@@ -103,9 +114,16 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("CVED_POST_EVENT_SECONDS", "CLIP_CACHE_POST_EV_TIME"),
     )
     min_event_objects: int = Field(default=3, ge=1)
+    #: Seconds a tracked object must persist before it can trigger an event.
+    #: 0 disables the gate, which is the default: a single frame is enough.
+    min_dwell_seconds: float = Field(default=0.0, ge=0.0, le=3600.0)
     min_clip_seconds: float = Field(default=1.0, ge=0.0)
     max_clip_seconds: float = Field(default=30.0, gt=0.0)
     event_cooldown_seconds: float = Field(default=3.0, ge=0.0)
+    #: Newest events to keep. 0 keeps everything, which is right for a short
+    #: investigation but lets a long-running camera fill the disk; set it on any
+    #: deployment that runs unattended.
+    event_retention: int = Field(default=0, ge=0)
     frame_stride: int = Field(
         default=0,
         ge=0,

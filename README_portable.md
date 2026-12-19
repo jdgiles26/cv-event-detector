@@ -227,7 +227,9 @@ launch scripts keep working unchanged.
 | `CVED_OUTPUT_DIR` | `/tmp/via/output` | Clips, keyframes and metadata. |
 | `CVED_DB_PATH` | `<output>/events.db` | SQLite event store. |
 | `CVED_WEIGHTS_DIR` | `~/.cache/cved/models` | Detector weight cache. |
-| `CVED_API_KEY` | unset | When set, mutating endpoints require `X-API-Key` or a bearer token. |
+| `CVED_API_KEY` | unset | When set, **every** `/api/*` route requires a key; `/health`, `/ready` and `/metrics` stay open. |
+| `CVED_API_KEY_ALLOW_QUERY` | `true` | Also accept the key as `?api_key=`. `<img>`, `<video>` and `EventSource` cannot send headers, so the live preview, inline playback and the event feed need this. Turn it off behind a proxy that logs URLs. |
+| `CVED_EVENT_RETENTION` | `0` | Keep only the newest N events; older rows and the clips, keyframes and metadata they referenced are deleted at startup. `0` = unlimited. |
 | `CVED_CORS_ORIGINS` | `*` | Comma-separated allowed origins. |
 
 ### Detection
@@ -238,6 +240,8 @@ launch scripts keep working unchanged.
 | `CVED_DETECTOR_PROVIDERS` | auto | Comma-separated ONNX Runtime providers. |
 | `CVED_CONF_THRESHOLD` | `0.30` | Minimum detection confidence. |
 | `CVED_IOU_THRESHOLD` | `0.45` | NMS IoU threshold. |
+| `CVED_MAX_DETECTIONS` | `100` | Boxes kept per frame after NMS. |
+| `CVED_DETECTOR_INTRA_THREADS` | `0` | ONNX Runtime intra-op threads. `0` lets the runtime choose; pin it on a shared or small VM so inference cannot take every core. |
 | `CVED_FRAME_STRIDE` | `0` | Process every (stride+1)-th frame. |
 | `CVED_ALLOW_WEIGHT_DOWNLOAD` | `true` | Set `false` for an air-gapped host. |
 
@@ -246,6 +250,7 @@ launch scripts keep working unchanged.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `CVED_MIN_EVENT_OBJECTS` | `3` | Simultaneous wanted objects that open an event. |
+| `CVED_MIN_DWELL_SECONDS` | `0` | The objects must also persist this long before an event opens. Rejects a car crossing the frame while keeping one that parks. `0` = off. |
 | `CVED_PRE_EVENT_SECONDS` | `5` | Context kept before the trigger. |
 | `CVED_POST_EVENT_SECONDS` | `10` | Quiet period before the clip closes. |
 | `CVED_MIN_CLIP_SECONDS` | `1` | Shorter events are discarded. |
@@ -253,6 +258,7 @@ launch scripts keep working unchanged.
 | `CVED_EVENT_COOLDOWN_SECONDS` | `3` | Suppresses near-duplicate events. |
 | `CVED_OVERLAY` | `true` | Draw boxes, zones and status onto frames. |
 | `CVED_PREVIEW_ENABLED` | `true` | Serve MJPEG previews and snapshots. |
+| `CVED_PREVIEW_MAX_WIDTH` | `960` | Previews are downscaled to this width. Only the preview is affected; clips and keyframes keep the source resolution. |
 
 These values are the defaults for a pipeline the caller does not tune. An
 explicit `params` block on `POST /api/pipeline` always wins.

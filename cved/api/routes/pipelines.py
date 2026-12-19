@@ -13,14 +13,17 @@ from ..state import AppState, get_state, require_api_key
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api", tags=["pipelines"])
+# require_api_key is attached to the whole router, not to individual routes:
+# the reads serve footage and configuration, so they need the same guard as
+# the writes. /health, /ready and /metrics live on health.router, which has
+# no such dependency, so probes keep working without a credential.
+router = APIRouter(prefix="/api", tags=["pipelines"], dependencies=[Depends(require_api_key)])
 
 
 @router.post(
     "/pipeline",
     response_model=CreatePipelineResponse,
     summary="Create a pipeline",
-    dependencies=[Depends(require_api_key)],
 )
 async def create_pipeline(
     request: CreatePipelineRequest, state: AppState = Depends(get_state)
@@ -80,7 +83,6 @@ async def get_pipeline(pipeline_id: str, state: AppState = Depends(get_state)) -
 @router.delete(
     "/pipeline",
     summary="Delete a pipeline",
-    dependencies=[Depends(require_api_key)],
 )
 async def delete_pipeline(
     payload: dict[str, Any] = Body(default_factory=dict),

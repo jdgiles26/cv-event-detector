@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "claude/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  lint:
+    name: Lint and format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install --upgrade pip
+      - run: pip install "ruff>=0.5.0"
+      - name: ruff check
+        run: ruff check .
+      - name: ruff format --check
+        run: ruff format --check .
+
+  test:
+    name: Tests (py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Run the suite
+        run: pytest -q --timeout=300
+      - name: Coverage (informational)
+        if: matrix.python == '3.12'
+        run: pytest -q --timeout=300 --cov=cved --cov-report=term-missing
+
+  mutation:
+    name: Mutation score floor
+    runs-on: ubuntu-latest
+    # The full campaign takes ~40 minutes. CI guards only the modules that have
+    # been worked to a known score, so a regression in their suites fails here
+    # instead of being discovered the next time someone runs the campaign by hand.
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: zones.py must stay at or above 96%
+        run: |
+          python tools/mutate.py --module cved/events/zones.py \
+            --tests tests/test_zones.py --python python --json-out zones.json
+          python tools/check_score.py zones.json 96.0
+      - name: retention.py must stay at or above 92%
+        run: |
+          python tools/mutate.py --module cved/store/retention.py \
+            --tests "tests/test_hardening.py::TestRetentionActuallyRuns" \
+            --python python --json-out retention.json
+          python tools/check_score.py retention.json 92.0
+      - name: engine.py must stay at or above 84%
+        run: |
+          python tools/mutate.py --module cved/events/engine.py \
+            --tests tests/test_event_engine.py --python python --json-out engine.json
+          python tools/check_score.py engine.json 84.0
+      - name: Upload mutation reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutation-reports
+          path: "*.json"
+          if-no-files-found: ignore
+
+  docker:
+    name: Docker image builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

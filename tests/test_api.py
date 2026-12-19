@@ -739,9 +739,23 @@ class TestApiKeyEnforcement:
         async with running_app(secret) as client:
             yield client
 
-    async def test_reads_stay_open(self, secured: httpx.AsyncClient) -> None:
+    async def test_liveness_probes_stay_open(self, secured: httpx.AsyncClient) -> None:
+        """Only the probes an orchestrator needs before it has any credential."""
         assert (await secured.get("/health")).status_code == 200
-        assert (await secured.get("/api/events")).status_code == 200
+        assert (await secured.get("/ready")).status_code in (200, 503)
+
+    async def test_reads_need_a_key_too(self, secured: httpx.AsyncClient) -> None:
+        """Reads used to be open; they carried clips, keyframes and the feed.
+
+        Enumerating events discloses what a camera saw, and the clip and
+        keyframe endpoints hand over the footage itself, so a read is not less
+        sensitive than a mutation here.
+        """
+        for path in ("/api/events", "/api/pipelines", "/api/system"):
+            assert (await secured.get(path)).status_code == 401, path
+        assert (
+            await secured.get("/api/events", headers={"X-API-Key": "s3cret"})
+        ).status_code == 200
 
     async def test_mutation_without_a_key_is_401(self, secured: httpx.AsyncClient) -> None:
         response = await secured.post("/api/pipeline", json={"name": "x"})

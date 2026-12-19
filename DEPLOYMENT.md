@@ -193,8 +193,20 @@ setting for an operator console.
 
 If you run `--public` (or `ssh exe.dev share set-public <vm>`), anyone with the
 URL reaches the console and the API. Set `CVED_API_KEY` in
-`/srv/cved/app/.env` first; every `/api/*` route then requires
-`X-API-Key`, and the console prompts for it and keeps it in `localStorage`.
+`/srv/cved/app/.env` first. Every `/api/*` route then requires a key,
+**reads included** — enumerating events discloses what a camera saw, and the
+clip and keyframe routes hand over the footage itself. Only `/health`,
+`/ready` and `/metrics` stay open, so an orchestrator can still probe the
+service. The console prompts for the key and keeps it in `localStorage`.
+
+A key may be presented three ways: an `X-API-Key` header, an
+`Authorization: Bearer` header, or an `api_key` query parameter. The query
+form exists because the live MJPEG preview, the inline clip player and the
+event feed are issued by `<img>`, `<video>` and `EventSource`, none of which
+can set a header. It does mean the key appears in browser history and in any
+proxy's access log, so behind a logging proxy set
+`CVED_API_KEY_ALLOW_QUERY=false` — the REST API is then unaffected and only
+those three in-page features stop working.
 
 Ports 3000–9999 are proxied too, at `https://<vm>.exe.xyz:3456/`, so the
 Grafana of the `observability` profile is reachable at
@@ -227,7 +239,10 @@ deployment:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `CVED_HOST`, `CVED_PORT` | `0.0.0.0`, `8000` | Bind address. |
-| `CVED_API_KEY` | unset | When set, `/api/*` requires `X-API-Key`. |
+| `CVED_API_KEY` | unset | When set, every `/api/*` route (reads included) requires a key. |
+| `CVED_API_KEY_ALLOW_QUERY` | `true` | Also accept `?api_key=`; needed by `<img>`/`EventSource`. |
+| `CVED_EVENT_RETENTION` | `0` | Keep only the newest N events, deleting older rows **and their files**. `0` = unlimited. |
+| `CVED_MIN_DWELL_SECONDS` | `0` | Objects must persist this long before an event opens. |
 | `CVED_OUTPUT_DIR` | `./output` | Clips, keyframes, metadata sidecars. |
 | `CVED_DB_PATH` | `<output>/events.db` | SQLite event store (WAL). |
 | `CVED_DETECTOR` | `yolox-nano` | `yolox-nano`/`-tiny`/`-s`, or `onnx:/path.onnx`. |
@@ -291,15 +306,33 @@ you `DELETE /api/stream`; a file source stops at the end unless
 Run inside a container from `cv-event-detector:portable`, CPU-only, no GPU:
 
 * `/health`, `/ready`, `/`, `/ui/app.js`, `/metrics` and `/api/system` all serve;
-* a real 60-frame video produced 49 detections and 1 event at 70 fps of
-  processing throughput;
-* the clip is H.264, 854×480, 60 frames, 76 kB, and `browser_playable` is
-  `true` — `ffprobe` on the bytes served by `/api/events/{id}/clip` confirms
-  the codec;
+* a real 60-frame video (`media/driveway.mp4`) produced 78 detections and
+  1 event — peak 4 objects over 5.8 s, `{"dog": 2, "cat": 2}`;
+* the clip is H.264, 854×480, yuv420p, 60 frames, 6.0 s, and
+  `browser_playable` is `true` — `ffprobe` on the bytes actually served by
+  `/api/events/{id}/clip` confirms the codec;
 * three keyframes and the metadata sidecar serve over HTTP;
+* with `CVED_API_KEY` set, `/api/events`, `/api/system`, `/api/pipelines`, the
+  clip and the keyframes each return `401` unauthenticated and `200` with the
+  key, while `/health`, `/ready` and `/metrics` stay open. `/ready` reports
+  `{"detector_loaded": true, "store_writable": true}` from a real write probe;
+* the operator console was driven by a real headless Chromium against the
+  secured server: the SSE feed reached `live` and the MJPEG preview decoded at
+  854×480, with **zero 401s, zero failed requests and zero console errors**.
+  Without a stored key the same page degrades honestly — 16 `401`s, a
+  `reconnecting` feed and a visible error toast, rather than a blank panel;
 * with `CVED_REVIEW_ENABLED=true` against a real llama.cpp server running
-  SmolVLM-256M, the event reached `review.status = "confirmed"` in 11.3 s,
-  across two attempts, with the verdict stored and served in the event payload.
+  SmolVLM-256M, the event reached `review.status = "confirmed"` in 9.8 s on
+  **attempt 1**, with the verdict stored and served in the event payload.
+  Before the schema was sent to the server this same model returned `{}` three
+  times and the review failed;
+* **restart reconciliation**: an event left at `pending` (the state a crash
+  leaves) was re-reviewed automatically on the next start — `Re-queued 1
+  interrupted review(s)` — and reached `confirmed`;
+* **retention**: with `CVED_EVENT_RETENTION=1`, startup logged `removed 1
+  event(s) beyond the newest 1, unlinked 5 file(s)`; the directory went from
+  10 files to 5 and the surviving event's clip still served 100,916 bytes, so
+  only genuinely orphaned files were removed.
 
 `scripts/exedev-setup.sh` was executed in a disposable Ubuntu 24.04 container,
 with and without network: it exits 0 either way, records each step's outcome in
@@ -354,8 +387,9 @@ an older `events.db`.
 | --- | --- |
 | `/ready` says `not_ready`, `detector_loaded: false` | Weights missing or corrupt. `cved weights pull yolox-nano`; inside the container, `docker compose exec detector cved weights list`. |
 | Clips download but will not play | `ffmpeg` is absent, so clips stayed `mp4v`. Install it; the event payload's `video.browser_playable` tells you which it is. |
-| Review stuck on `pending`, then `failed` | The model server is unreachable or the model ID is wrong. `curl $CVED_LLM_BASE_URL/models`. The circuit breaker opens after 5 consecutive failures and half-opens after 60 s; `/health` shows its state. |
-| Review `failed` with a timeout on a small VM | A 3B model on 2 vCPUs can take minutes. Raise `CVED_REVIEW_TIMEOUT_SECONDS`, cut `CVED_REVIEW_KEYFRAMES` to 1, use a smaller model, or resize the VM. |
+| Container exits immediately: `sqlite3.OperationalError: unable to open database file` | A **bind-mounted** data directory the image's user cannot write. The image runs as uid 10001; a named volume is chowned for you, a host directory is not. `sudo chown -R 10001:10001 <dir>`, or use the named volume in `compose.portable.yaml`. |
+| Review stuck on `pending`, then `unavailable` | The model server is unreachable or the model ID is wrong. `curl $CVED_LLM_BASE_URL/models`. The circuit breaker opens after 5 consecutive failures and half-opens after 60 s; `/health` shows its state. |
+| Review ends in `error` with a timeout on a small VM | A 3B model on 2 vCPUs can take minutes. Raise `CVED_REVIEW_TIMEOUT_SECONDS`, cut `CVED_REVIEW_KEYFRAMES` to 1, use a smaller model, or resize the VM. |
 | Events never open | `CVED_MIN_EVENT_OBJECTS` is above what the scene contains, or the prompt names classes the detector does not have. `/api/streams` reports `unresolved_prompt_terms`; COCO's 80 classes are what YOLOX knows. |
 | No events but detections climb | Same cause. Try `cved process <file> --min-objects 1 --json` to see the detections without the event rule. |
 | Docker build fails with `certificate verify failed` | A TLS-inspecting proxy. Pass `--secret id=ca_bundle,src=<ca.crt>` and `--network host`, as above. |

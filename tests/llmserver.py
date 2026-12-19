@@ -30,6 +30,10 @@ class Reply:
     raw_body: str | None = None
     delay: float = 0.0
     reject_json_mode: bool = False
+    #: Reject only ``response_format.type == "json_schema"``, the way a server
+    #: that understands ``json_object`` but not full schemas does. Lets a test
+    #: land on the middle rung of the downgrade ladder.
+    reject_schema_mode: bool = False
     #: Return ``message.content`` as a list of parts, as some servers do.
     content_as_parts: bool = False
     #: Return a well-formed response with an empty ``choices`` array.
@@ -161,6 +165,17 @@ def _make_handler(state: ModelServer) -> type[BaseHTTPRequestHandler]:
                     self._send(
                         400,
                         json.dumps({"error": "response_format is not supported"}),
+                        "application/json",
+                    )
+                    return
+
+                if (
+                    reply.reject_schema_mode
+                    and (body.get("response_format") or {}).get("type") == "json_schema"
+                ):
+                    self._send(
+                        400,
+                        json.dumps({"error": "json_schema response_format is not supported"}),
                         "application/json",
                     )
                     return

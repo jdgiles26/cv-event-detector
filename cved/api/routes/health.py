@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, Response
 from ... import __version__
 from ...detect.registry import describe_available
 from ...telemetry.tracing import tracing_enabled
-from ..state import AppState, describe_runtime, get_state
+from ..state import AppState, describe_runtime, get_state, require_api_key
 
 router = APIRouter(tags=["system"])
 
@@ -53,9 +53,12 @@ async def health(state: AppState = Depends(get_state)) -> dict[str, Any]:
 async def ready(response: Response, state: AppState = Depends(get_state)) -> dict[str, Any]:
     """Returns 503 until the detector is loaded and the store is writable."""
     detector = describe_runtime(state)
+    # output_dir.is_dir() proved neither that the database was where
+    # CVED_DB_PATH said nor that its directory was writable, so a read-only
+    # store reported ready and failed on the first insert instead.
     checks = {
         "detector_loaded": bool(detector.get("loaded")),
-        "store_writable": state.settings.output_dir.is_dir(),
+        "store_writable": await asyncio.to_thread(state.store.healthy),
     }
     ok = all(checks.values())
     if not ok:
@@ -75,7 +78,13 @@ async def metrics(state: AppState = Depends(get_state)) -> Response:
     return Response(content=body, media_type=content_type)
 
 
-@router.get("/api/detectors", summary="Available detector weights")
+# Guarded individually: this router also carries the unauthenticated probes,
+# so the dependency cannot be attached to the router as a whole.
+@router.get(
+    "/api/detectors",
+    summary="Available detector weights",
+    dependencies=[Depends(require_api_key)],
+)
 async def detectors(state: AppState = Depends(get_state)) -> dict[str, Any]:
     return {
         "status": "success",
@@ -89,7 +98,11 @@ async def detectors(state: AppState = Depends(get_state)) -> dict[str, Any]:
     }
 
 
-@router.get("/api/system", summary="Effective configuration and environment")
+@router.get(
+    "/api/system",
+    summary="Effective configuration and environment",
+    dependencies=[Depends(require_api_key)],
+)
 async def system(state: AppState = Depends(get_state)) -> dict[str, Any]:
     settings = state.settings
     llm: dict[str, Any] = {"enabled": settings.review_enabled}

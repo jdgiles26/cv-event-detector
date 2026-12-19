@@ -128,13 +128,35 @@ model that has never produced valid JSON in its life. The contract:
 * The circuit breaker opens after 5 consecutive failures and half-opens after
   60 s. Its state is reported by `/health` and by
   `cved_review_breaker_state`.
-* JSON mode is requested, and a server that rejects `response_format` is
-  retried without it. Several local servers do.
+* **The verdict schema is sent to the server, not just described in the
+  prompt.** `response_format: {"type": "json_schema", …}` carries
+  `ReviewVerdict.model_json_schema()`, which llama.cpp compiles to a GBNF
+  grammar and vLLM and Ollama handle equivalently. A reply that violates the
+  schema becomes unrepresentable rather than merely discouraged. Measured on
+  SmolVLM-256M: without it the model answers `{}` and burns all three
+  attempts; with it the same model is correct on attempt 1.
+* **Support is negotiated by downgrading, not by probing.** A capability
+  check before every review would cost a round trip each time, so the client
+  asks for the most it can use and steps down on a 400/404/422/501:
+  `json_schema` → `json_object` → no `response_format`. `_downgrade_json_mode`
+  owns that ladder. A downgrade is transport, not a failed verdict, so it does
+  **not** consume one of the three review attempts.
+* `strict` is deliberately not set on the schema. It obliges
+  `additionalProperties: false` and every field to be required, which a
+  pydantic schema carrying defaults does not satisfy; the grammar constraint
+  works without it.
 * Images go as `image_url` data URIs and must be **byte-identical** to the
   stored keyframes; `tests/test_review.py` asserts that.
 
 Review never blocks event persistence. An event is written, then reviewed, and
-its `review.status` moves `pending → confirmed | rejected | failed`.
+its `review.status` moves from `pending` to one of the terminal states in
+`ReviewStatus`: `confirmed`, `rejected`, `inconclusive`, `unavailable` or
+`error` (`disabled` when review is off). There is no `failed`.
+
+A restart is the one case where nothing can report an outcome, so
+`cved/store/startup.py` reconciles it: an event still at `pending` is
+re-reviewed when its keyframes are still on disk, and otherwise closed out as
+`unavailable`. Nothing may leave an event at `pending` permanently.
 
 ---
 
@@ -157,8 +179,10 @@ CVED_TEST_LLM_VISION_MODEL=<model-alias> \
   .venv/bin/python -m pytest -q -m requires_llm
 ```
 
-411 tests are collected. The whole suite must pass; `requires_llm` must pass
-whenever a model is reachable.
+467 tests are collected. The whole suite must pass; `requires_llm` must pass
+whenever a model is reachable. With a model server running, the expected
+result is 467 passed and **nothing skipped** -- a skip there means the server
+was not actually reached.
 
 Then prove the thing actually runs:
 
@@ -273,6 +297,16 @@ open-vocabulary name for API compatibility, and `/api/streams` reports
 `unresolved_prompt_terms` for anything the detector's class list does not
 cover.
 
-If `CVED_API_KEY` is set, send `X-API-Key` on every `/api/*` request;
-`/health`, `/ready` and `/metrics` stay open so an orchestrator can probe
-them.
+If `CVED_API_KEY` is set, send `X-API-Key` on every `/api/*` request --
+**reads included**: listing events discloses what a camera saw, and the clip
+and keyframe routes serve the footage. `/health`, `/ready` and `/metrics` stay
+open so an orchestrator can probe the service before it has a credential.
+
+`Authorization: Bearer <key>` and `?api_key=<key>` are accepted too. The query
+form is not a convenience: `<img>`, `<video>` and `EventSource` issue their
+own requests and cannot set a header, so the live preview, inline playback and
+the event feed have no other way to authenticate. `CVED_API_KEY_ALLOW_QUERY`
+turns it off for deployments behind a URL-logging proxy, at the cost of those
+three in-page features. When adding a route that a browser will load by URL
+rather than by `fetch`, it must keep working under the query form; when adding
+one that takes a credential any other way, do not.
